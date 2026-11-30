@@ -1,0 +1,87 @@
+name: Build Russian POI regions
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: GitHub Release tag for the region databases
+        type: string
+        required: true
+        default: regions-latest
+
+permissions: {}
+
+concurrency:
+  group: build-russian-regions
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool sqlite3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/tools/poi-db/package-lock.json
+
+      - name: Install POI pipeline dependencies
+        working-directory: extension/tools/poi-db
+        run: npm ci
+
+      - name: Build only the three Russian federal districts
+        working-directory: extension/tools/poi-db
+        run: |
+          set -euo pipefail
+          for id in \
+            russia-central-federal-district \
+            russia-northwestern-federal-district \
+            russia-south-federal-district; do
+            echo "==> Building $id"
+            REBUILD=1 FORCE_DOWNLOAD=1 ./build-region-file.sh "$id"
+          done
+          echo "---- Built files ----"
+          ls -lh dist/*.sqlite.gz
+
+      - name: Generate the Russia-only manifest
+        working-directory: extension/tools/poi-db
+        env:
+          REGIONS_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.tag }}/
+          REGION_DATA_VERSION: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          npx --yes tsx build-manifest.ts
+          echo "---- Manifest ----"
+          cat dist/manifest.json
+          node -e 'const m=require("./dist/manifest.json"); const ids=m.regions.map(r=>r.id).sort(); const expected=["russia-central-federal-district","russia-northwestern-federal-district","russia-south-federal-district"].sort(); if(JSON.stringify(ids)!==JSON.stringify(expected)) { console.error("Unexpected manifest region IDs", ids); process.exit(1); }'
+
+      - name: Create release if needed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Russian POI regions" \
+              --latest=false \
+              --notes "Three downloadable Russian federal-district POI databases built from OpenStreetMap data via Geofabrik extracts. Data is licensed under ODbL 1.0."
+          fi
+
+      - name: Publish database files and manifest
+        working-directory: extension/tools/poi-db
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: gh release upload "$TAG" dist/*.sqlite.gz dist/manifest.json --clobber
